@@ -232,7 +232,7 @@ struct PlaybackTests {
   }
 
   @Test
-  func detectsMinorityHLSAdSegmentWithoutRewritingTimeline() throws {
+  func detectsExplicitHLSAdSegmentWithoutRewritingTimeline() throws {
     let playlist = """
     #EXTM3U
     #EXT-X-TARGETDURATION:10
@@ -255,12 +255,41 @@ struct PlaybackTests {
     """
     let detection = HlsAdSkipDetector.detect(
       playlist: playlist,
-      baseURL: URL(string: "https://cdn.example/show/index.m3u8")
+      baseURL: URL(string: "https://cdn.example/show/index.m3u8"),
+      options: .init(adPatterns: ["/ads/"])
     )
     let skip = try #require(detection.skips.first)
     #expect(detection.skips.count == 1)
     #expect(abs(skip.start - 60) < 0.01)
     #expect(abs((skip.end ?? 0) - 65) < 0.01)
+  }
+
+  @Test
+  func doesNotSkipNormalContentAtCDNChangesOrDiscontinuities() {
+    let playlist = """
+    #EXTM3U
+    #EXTINF:10,
+    main/1.ts
+    #EXTINF:10,
+    main/2.ts
+    #EXTINF:10,
+    main/3.ts
+    #EXTINF:10,
+    main/4.ts
+    #EXTINF:10,
+    main/5.ts
+    #EXTINF:10,
+    main/6.ts
+    #EXT-X-DISCONTINUITY
+    #EXTINF:5,
+    alternate/7.ts
+    #EXT-X-ENDLIST
+    """
+    let detection = HlsAdSkipDetector.detect(
+      playlist: playlist,
+      baseURL: URL(string: "https://cdn.example/show/index.m3u8")
+    )
+    #expect(detection.skips.isEmpty)
   }
 
   @Test

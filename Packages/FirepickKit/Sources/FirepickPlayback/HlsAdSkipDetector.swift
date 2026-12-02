@@ -6,11 +6,8 @@ import Foundation
 /// Keeps the original timeline (AVPlayer/MPV seek) instead of rewriting the
 /// m3u8 — safer for AES implicit IV, byte ranges, and multi-rendition sync.
 ///
-/// Heuristics (legacy `HlsAdsParser` shape):
-/// 1. Only playlists with `#EXT-X-ENDLIST`
-/// 2. Path/prefix minority groups when the majority group is > 50% of segments
-/// 3. Discontinuity blocks that are not the majority duration block
-/// 4. Optional `ads` host/pattern hits from the warehouse config
+/// Only explicit warehouse ad patterns can identify ads. CDN path changes and
+/// discontinuities also occur in normal content and are not evidence of ads.
 public enum HlsAdSkipDetector {
   public struct Options: Sendable, Equatable {
     /// Warehouse `ads` entries: substring or regex (same spirit as CatVod).
@@ -91,12 +88,6 @@ public enum HlsAdSkipDetector {
       }
     }
 
-    // 2) Path/prefix minority groups (FongMi findMinorityGroup).
-    applyPathMinorityAds(segments: segments, flags: &adFlags)
-
-    // 3) Discontinuity blocks that are not the majority duration block.
-    applyDiscontinuityMinorityAds(segments: segments, flags: &adFlags)
-
     let adCount = adFlags.filter(\.self).count
     guard adCount > 0, adCount < segments.count else {
       return Detection(skips: [], reason: adCount == 0 ? "no-ads" : "all-ads")
@@ -152,85 +143,6 @@ public enum HlsAdSkipDetector {
     if text.contains("m3u8") { return true }
     if url.pathExtension.lowercased() == "m3u8" { return true }
     return false
-  }
-
-  // MARK: - Heuristics
-
-  private static func applyPathMinorityAds(
-    segments: [Segment],
-    flags: inout [Bool]
-  ) {
-    var groups: [String: [Int]] = [:]
-    for (index, segment) in segments.enumerated() {
-      let key = pathGroupKey(for: segment.absoluteURL)
-      groups[key, default: []].append(index)
-    }
-    guard groups.count >= 2 else { return }
-    let sorted = groups.values.sorted { $0.count > $1.count }
-    guard let majority = sorted.first,
-      majority.count * 2 > segments.count
-    else { return }
-    let majorityKey = pathGroupKey(for: segments[majority[0]].absoluteURL)
-    for (key, indices) in groups where key != majorityKey {
-      for index in indices {
-        flags[index] = true
-      }
-    }
-  }
-
-  private static func applyDiscontinuityMinorityAds(
-    segments: [Segment],
-    flags: inout [Bool]
-  ) {
-    var blocks: [[Int]] = []
-    var current: [Int] = []
-    for (index, segment) in segments.enumerated() {
-      if segment.discontinuityBefore, !current.isEmpty {
-        blocks.append(current)
-        current = []
-      }
-      current.append(index)
-    }
-    if !current.isEmpty { blocks.append(current) }
-    guard blocks.count >= 2 else { return }
-
-    let durations = blocks.map { indices in
-      indices.reduce(0.0) { $0 + segments[$1].duration }
-    }
-    guard let maxDuration = durations.max(), maxDuration > 0 else { return }
-    let majorityIndices = durations.enumerated()
-      .filter { abs($0.element - maxDuration) < 0.001 }
-      .map(\.offset)
-    // Require a clear majority block (> 50% of total duration).
-    let total = durations.reduce(0, +)
-    guard maxDuration * 2 > total else { return }
-
-    for (blockIndex, indices) in blocks.enumerated()
-    where !majorityIndices.contains(blockIndex) {
-      // Only treat short discontinuity islands as ads (avoid killing alt CDN).
-      let blockDuration = durations[blockIndex]
-      guard blockDuration < maxDuration * 0.25 else { continue }
-      for index in indices {
-        flags[index] = true
-      }
-    }
-  }
-
-  private static func pathGroupKey(for url: URL) -> String {
-    let host = (url.host ?? "").lowercased()
-    var path = url.path
-    if path.hasSuffix("/") { path.removeLast() }
-    if let slash = path.lastIndex(of: "/") {
-      path = String(path[..<slash])
-    }
-    // Collapse numeric / hash leaf folders that differ per segment.
-    let parts = path.split(separator: "/").map(String.init)
-    let normalized = parts.map { part -> String in
-      if part.count >= 8, part.allSatisfy(\.isHexDigit) { return "#" }
-      if part.allSatisfy(\.isNumber) { return "N" }
-      return part
-    }
-    return host + "/" + normalized.joined(separator: "/")
   }
 
   private static func ranges(from segments: [Segment], flags: [Bool]) -> [SkipSegment] {

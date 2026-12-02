@@ -602,20 +602,9 @@ struct PlayerView: View {
         configureRemoteCommandsIfNeeded()
         UIApplication.shared.isIdleTimerDisabled = true
       }
-      .task(id: request.id) {
+      .task(id: "\(request.id)|\(episode?.id ?? "")") {
         if activeRequest == nil {
           await loadAvailableSource()
-        } else if activeRequest?.url == request.url {
-          // Same URL: only seek during an intentional 切集 handoff. Otherwise
-          // ignore startPosition so scrub/±10 never jumps back to stale 片尾.
-          if mediaTransitionInFlight {
-            let target = max(0, request.startPosition)
-            stickyTime = target
-            lastReportedTime = target
-            await playbackEngine.seek(to: target)
-          }
-          activeRequest = request
-          if wantsPlaying { playbackEngine.play() }
         } else {
           await softReload(request)
         }
@@ -625,6 +614,11 @@ struct PlayerView: View {
         async let danmakuReady: Void = loadDanmaku()
         async let adSkipReady: Void = enrichCloudAdSkipsIfNeeded()
         _ = await (danmakuReady, adSkipReady)
+      }
+      .onChange(of: isPlaying) { _, _ in scheduleHideControls() }
+      .onChange(of: isCenterLoading) { _, _ in scheduleHideControls() }
+      .onChange(of: showControls) { _, visible in
+        if visible { scheduleHideControls() }
       }
       .onChange(of: avEngine.currentTime) { _, time in
         notePlaybackClock(
@@ -2656,7 +2650,7 @@ struct PlayerView: View {
           } else {
             dragAxis = .vertical
             dragStartBrightness = UIScreen.main.brightness
-            dragStartVolume = volumeProxy.volume
+            dragStartVolume = AVAudioSession.sharedInstance().outputVolume
           }
         }
         guard let dragAxis else { return }
@@ -3177,14 +3171,19 @@ struct PlayerView: View {
 
   private func enrichCloudAdSkipsIfNeeded() async {
     cloudAdSkips = []
+    let media = activeRequest ?? request
+    let episodeID = activeEpisode?.id
     guard model.cloudAdSkipEnabled,
-      HlsAdSkipDetector.looksLikeHLS(request.url)
+      HlsAdSkipDetector.looksLikeHLS(media.url)
     else { return }
     let detection = await HlsAdSkipDetector.detectResolvingMaster(
-      url: request.url,
-      headers: request.headers,
+      url: media.url,
+      headers: media.headers,
       options: .init(adPatterns: model.configuration.ads ?? [])
     )
+    guard !Task.isCancelled, (activeRequest ?? request).url == media.url,
+      activeEpisode?.id == episodeID
+    else { return }
     cloudAdSkips = detection.skips
   }
 
@@ -3492,18 +3491,36 @@ struct PlayerView: View {
   private func softReload(_ next: PlaybackRequest) async {
     if activeRequest?.url == next.url {
       // Same media: seek only for intentional 切集; never for stale history bumps.
-      if mediaTransitionInFlight {
+      let episodeChanged = activeEpisode?.id != episode?.id
+      if episodeChanged, !skipNextLeavePersist {
+        persistWatchProgress(force: true)
+      }
+      skipNextLeavePersist = false
+      if mediaTransitionInFlight || episodeChanged {
         let target = max(0, next.startPosition)
         stickyTime = target
         lastReportedTime = target
+        lastProgressMediaTime = target
         await playbackEngine.seek(to: target)
         mediaTransitionInFlight = false
         silentHandoff = false
         freezeFrame = nil
       }
+      if episodeChanged {
+        didAutoSkipIntro = false
+        didHandleEnded = false
+        skippedAdSegmentKeys = []
+        cloudAdSkips = []
+        cancelNextEpisodeCountdown()
+        lastPersistedHistoryPosition = -1
+        activeEpisode = episode
+        activeFlag = flag
+        activeLineEpisodes = lineEpisodes
+      }
       isResolvingNext = false
       activeRequest = next
       if wantsPlaying { playbackEngine.play() }
+      scheduleHideControls()
       return
     }
     // Same episode + new URL ⇒ 换源. Detect before tearing down.
@@ -4324,7 +4341,8 @@ final class VolumeProxy {
   func setVolume(_ value: Float) {
     let clamped = min(1, max(0, value))
     volume = clamped
-    slider?.value = clamped
+    slider?.setValue(clamped, animated: false)
+    slider?.sendActions(for: .valueChanged)
   }
 }
 
@@ -4335,14 +4353,15 @@ private struct VolumeProxyHost: UIViewRepresentable {
     let container = UIView(frame: .zero)
     container.isUserInteractionEnabled = false
     container.clipsToBounds = true
-    container.isHidden = true
+    // MPVolumeView must remain attached and visible to control device volume.
+    container.isHidden = false
 
     let volume = MPVolumeView(frame: CGRect(x: -4000, y: -4000, width: 1, height: 1))
     volume.alpha = 0.001
     volume.isUserInteractionEnabled = false
     volume.showsVolumeSlider = true
     volume.setValue(false, forKey: "showsRouteButton")
-    volume.isHidden = true
+    volume.isHidden = false
     container.addSubview(volume)
 
     Self.stripRouteChrome(from: volume)

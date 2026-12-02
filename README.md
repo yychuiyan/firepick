@@ -19,7 +19,7 @@
 当前公开发布版本：
 
 ```text
-Version: 0.1.50
+Version: 0.1.51
 Build:   53
 SHA-256: 03635793bfade14a6f0a4c5e9a00dfab5806c27a3eef8738df4e9837f06ab13c
 ```
@@ -33,7 +33,7 @@ https://firepick-1302621537.cos.ap-shanghai.myqcloud.com/firepick/firepick.json
 当前 IPA 下载地址：
 
 ```text
-https://dl.yychuiyan.com/firepick/Firepick-0.1.50.ipa
+https://dl.yychuiyan.com/firepick/Firepick-0.1.51.ipa
 ```
 
 ## 功能概览
