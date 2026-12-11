@@ -4,13 +4,13 @@ import FirepickProvider
 import SwiftUI
 
 private enum BestSourceCheckFeedback: Equatable {
-  case currentBest
+  case noBetterFound
   case unavailable
   case switchFailed
 
   var title: String {
     switch self {
-    case .currentBest: "已最佳"
+    case .noBetterFound: "未发现更佳"
     case .unavailable: "检测失败"
     case .switchFailed: "已恢复"
     }
@@ -18,7 +18,7 @@ private enum BestSourceCheckFeedback: Equatable {
 
   var icon: String {
     switch self {
-    case .currentBest: "checkmark"
+    case .noBetterFound: "checkmark"
     case .unavailable: "exclamationmark"
     case .switchFailed: "arrow.uturn.backward"
     }
@@ -1077,7 +1077,7 @@ struct DetailView: View {
   private var bestSourceCheckColor: Color {
     if pendingBestSource != nil { return .orange }
     switch bestSourceCheckFeedback {
-    case .currentBest: return .green
+    case .noBetterFound: return .green
     case .unavailable: return .secondary
     case .switchFailed: return .orange
     case nil: return .orange
@@ -1090,7 +1090,7 @@ struct DetailView: View {
     }
     if pendingBestSource != nil { return "发现更佳线路，等待确认" }
     switch bestSourceCheckFeedback {
-    case .currentBest: return "当前线路已是最佳"
+    case .noBetterFound: return "本次检测未发现更佳线路"
     case .unavailable: return "线路检测失败"
     case .switchFailed: return "新线路加载失败，已恢复当前线路"
     case nil: return "检测最佳播放线路"
@@ -1270,7 +1270,7 @@ struct DetailView: View {
       return isAutomaticLatestEpisodeCheck ? nil : "正在检测最佳线路"
     }
     switch bestSourceCheckFeedback {
-    case .currentBest: return "当前线路已是最佳"
+    case .noBetterFound: return "本次检测未发现更佳线路"
     case .unavailable: return "线路检测失败"
     case .switchFailed: return "新线路加载失败，已恢复当前线路"
     case nil: return nil
@@ -1347,7 +1347,9 @@ struct DetailView: View {
     let currentEpisodeCount = EpisodeUpdatePolicy.episodeCount(in: detail)
     let advertisedCounts = await model.providerEpisodeCountsHavingTitle(detail.name)
     guard !Task.isCancelled else { return }
-    let allStations = (orderedPlayableStations ?? model.collectionStations)
+    // The frozen autoplay list may contain only the current complete source.
+    // A fresh manual check must inspect the full active pool.
+    let allStations = model.collectionStations
       .filter { stationProviderKey($0) != startingProvider }
     let latestStations = rankedStationsForPlayback(
       allStations.filter {
@@ -1355,13 +1357,15 @@ struct DetailView: View {
       }
     )
     let hasNewEpisodes = !latestStations.isEmpty
-    let candidates =
-      hasNewEpisodes
-      ? Array(latestStations.prefix(3))
-      : Array(rankedStationsForPlayback(allStations).prefix(3))
+    let latestKeys = Set(latestStations.map(stationProviderKey))
+    let candidates = automatic
+      ? latestStations
+      : latestStations + rankedStationsForPlayback(allStations.filter {
+        !latestKeys.contains(stationProviderKey($0))
+      })
 
     guard !candidates.isEmpty else {
-      if !automatic { markCurrentSourceBest() }
+      if !automatic { markNoBetterSourceFound() }
       return
     }
     if automatic, !hasNewEpisodes {
@@ -1407,7 +1411,7 @@ struct DetailView: View {
 
       let candidateEpisodeCount = EpisodeUpdatePolicy.episodeCount(in: candidateDetail)
       let discoversNewEpisodes = candidateEpisodeCount > currentEpisodeCount
-      if hasNewEpisodes, !discoversNewEpisodes { continue }
+      if automatic, hasNewEpisodes, !discoversNewEpisodes { continue }
       let minimumCandidateKBps =
         discoversNewEpisodes ? 120 : minimumSpeedCandidateKBps
 
@@ -1422,6 +1426,12 @@ struct DetailView: View {
         measuredKBps >= minimumCandidateKBps
       else { continue }
 
+      if let selectedPending {
+        if selectedPending.discoversNewEpisodes, !discoversNewEpisodes { continue }
+        if selectedPending.discoversNewEpisodes == discoversNewEpisodes,
+          (selectedPending.mediaKBps ?? 0) >= measuredKBps
+        { continue }
+      }
       selectedPending = PendingBestSource(
         providerKey: providerKey,
         stationName: station.name,
@@ -1434,7 +1444,6 @@ struct DetailView: View {
         startingProviderKey: startingProvider,
         playGeneration: startingGeneration
       )
-      break
     }
 
     guard !Task.isCancelled else { return }
@@ -1443,7 +1452,7 @@ struct DetailView: View {
       playGeneration == startingGeneration
     else { return }
     guard let selectedPending else {
-      if !automatic { markCurrentSourceBest() }
+      if !automatic { markNoBetterSourceFound() }
       return
     }
     if !selectedPending.discoversNewEpisodes,
@@ -1452,7 +1461,7 @@ struct DetailView: View {
       currentNow >= 300,
       measured < Int((Double(currentNow) * 1.1).rounded())
     {
-      if !automatic { markCurrentSourceBest() }
+      if !automatic { markNoBetterSourceFound() }
       return
     }
 
@@ -1564,9 +1573,9 @@ struct DetailView: View {
     }
   }
 
-  private func markCurrentSourceBest() {
-    showBestSourceFeedback(.currentBest)
-    showBestSourceToast("当前已是最优线路")
+  private func markNoBetterSourceFound() {
+    showBestSourceFeedback(.noBetterFound)
+    showBestSourceToast("本次检测未发现更佳线路，可稍后重试")
   }
 
   private func showBestSourceToast(_ message: String) {

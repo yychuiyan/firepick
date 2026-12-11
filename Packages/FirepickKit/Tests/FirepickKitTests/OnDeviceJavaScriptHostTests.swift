@@ -749,6 +749,48 @@ struct OnDeviceJavaScriptHostTests {
   }
 
   @Test
+  func horrorFilterSelectsMatchingLeafWhenServerIgnoresClass() async throws {
+    let session = try Self.makeSession(responders: [
+      "/genres": { request in
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let values = Dictionary(uniqueKeysWithValues: query.map { ($0.name, $0.value ?? "") })
+        if values["ac"] == "list" {
+          return Data(#"{"class":[{"type_id":"1","type_name":"动作片"},{"type_id":"2","type_name":"恐怖片"}]}"#.utf8)
+        }
+        if values["t"] == "2" {
+          return Data(#"{"pagecount":2,"list":[{"vod_id":"horror","vod_name":"恐怖电影夹具","type_id":"2"}]}"#.utf8)
+        }
+        return Data(#"{"pagecount":2,"list":[{"vod_id":"action","vod_name":"动作电影夹具","type_id":"1","type_name":"动作片"}]}"#.utf8)
+      }
+    ])
+    let host = OnDeviceJavaScriptHost(session: session)
+    let result = try await host.invoke(
+      api: "https://dl.yychuiyan.com/firepick/firepick-cms.js?v=22",
+      ext: Self.providerExtension([("genres", "https://fixture.local/genres")]),
+      method: .categoryContent,
+      arguments: [.string("bucket|movie"), .string("1"), .bool(true), .object(["class": .string("恐怖")])]
+    )
+    #expect(result.list.map(\.name) == ["恐怖电影夹具"])
+    await host.destroy()
+  }
+
+  @Test
+  func completeSearchIncludesFifthProviderWhenFirstFourAlreadyMatch() async throws {
+    let payload = #"{"list":[{"vod_id":"1","vod_name":"光阴之外","type_name":"动漫","vod_remarks":"更新至51集"}]}"#
+    let keys = ["first", "second", "third", "fourth", "fifth"]
+    let session = try Self.makeSession(routes: Dictionary(uniqueKeysWithValues: keys.map { ("/" + $0, payload) }))
+    let host = OnDeviceJavaScriptHost(session: session)
+    let result = try await host.invoke(
+      api: "https://dl.yychuiyan.com/firepick/firepick-cms.js?v=22",
+      ext: Self.providerExtension(keys.map { ($0, "https://fixture.local/" + $0) }),
+      method: .searchContent,
+      arguments: [.string("光阴之外"), .bool(false), .string("1")]
+    )
+    #expect(Set(result.list.map { String($0.vodId.split(separator: "|")[0]) }) == Set(keys))
+    await host.destroy()
+  }
+
+  @Test
   func movieFacetsApplyClassAreaYearAndCombinedFiltersLocally() async throws {
     let session = try Self.makeSession(routes: ["/fast": Self.facetPayload])
     let host = OnDeviceJavaScriptHost(session: session)

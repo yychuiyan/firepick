@@ -1771,7 +1771,7 @@ export default class extends Spider {
   }
 
   /// One leaf type per provider for first screen (avoids 40+ typed requests).
-  preferredLeafTargets(bucket, targets) {
+  preferredLeafTargets(bucket, targets, classKey) {
     const prefer = {
       tv: /国产剧|连续剧|电视剧|港台剧|日韩剧|欧美剧|美剧|韩剧/,
       movie: /电影|动作片|喜剧片|爱情片|剧情片|科幻片|恐怖片|战争片|纪录片/,
@@ -1788,6 +1788,16 @@ export default class extends Spider {
       if (!prev) {
         best.set(key, target);
         continue;
+      }
+      // Explicit genres must choose their own leaf before generic first-screen
+      // preferences. Many CMS APIs ignore class= and only understand t=.
+      if (classKey && (bucket === 'movie' || bucket === 'tv') && classKey !== '漫威') {
+        const matches = String(target.typeName || '').indexOf(classKey) >= 0;
+        const prevMatches = String(prev.typeName || '').indexOf(classKey) >= 0;
+        if (matches !== prevMatches) {
+          if (matches) best.set(key, target);
+          continue;
+        }
       }
       if (re && re.test(target.typeName || '') && !re.test(prev.typeName || '')) {
         best.set(key, target);
@@ -1919,7 +1929,7 @@ export default class extends Spider {
           let targets = this.leafTargets(bucket).filter(function (target) {
             return providerKeys.has(target.provider.key);
           });
-          targets = this.preferredLeafTargets(bucket, targets);
+          targets = this.preferredLeafTargets(bucket, targets, classKey);
           if (targets.length) {
             const typed = await collectTypedLists(
               targets,
@@ -1960,7 +1970,7 @@ export default class extends Spider {
         let targets = this.leafTargets(bucket).filter(function (target) {
           return providerKeys.has(target.provider.key);
         });
-        targets = this.preferredLeafTargets(bucket, targets);
+        targets = this.preferredLeafTargets(bucket, targets, classKey);
         if (targets.length) {
           const typed = await collectTypedLists(
             targets,
@@ -2009,7 +2019,7 @@ export default class extends Spider {
           if (countryTargets.length) targets = countryTargets;
         }
       }
-      targets = this.preferredLeafTargets(bucket, targets);
+      targets = this.preferredLeafTargets(bucket, targets, classKey);
       if (targets.length) {
         const typedAccept = function (provider, row, target) {
           if (!itemAllowedForMode(row, self.adultMode)) return null;
@@ -2119,8 +2129,11 @@ export default class extends Spider {
       ),
       this.providerRotation
     );
-    // Wave 1: only the first few (already ordered for healthy/fast hosts).
-    const wave1 = configured.slice(0, Math.min(4, configured.length));
+    // Quick suggestions may use a short list. Full searches also back source
+    // switching, so every active provider must be searched even if early hosts hit.
+    const wave1 = quick
+      ? configured.slice(0, Math.min(4, configured.length))
+      : configured;
     let packed = await searchProviders(wave1, key, pg, 2500, this.adultMode);
     // Wave 2: rest of the active pool if wave 1 missed.
     if (packed.list.length === 0 && configured.length > wave1.length) {
