@@ -61,11 +61,12 @@ struct BrowseView: View {
   private var isInitialHomeLoading: Bool {
     // Cold start: restore has not finished — never flash “还没有内容”.
     if model.isRestoringSession {
-      return model.homeResult == nil
+      return model.homeResult?.list.isEmpty != false
     }
-    // Require homeResult == nil so an in-flight category fetch that still holds
-    // the previous list (or briefly empties) never replaces the grid with a spinner.
-    return hasActiveWarehouse && model.isLoadingHome && model.homeResult == nil
+    // Only placeholder when no historical cards exist. A refresh must keep
+    // previous posters visible until the source returns another non-empty list.
+    return hasActiveWarehouse && model.isLoadingHome
+      && model.homeResult?.list.isEmpty != false
   }
 
   var body: some View {
@@ -83,10 +84,13 @@ struct BrowseView: View {
 
         Group {
           if isInitialHomeLoading {
-            // Keep ProgressView OUT of ScrollView+refreshable — otherwise iOS shows
-            // both the system refresh spinner and our labeled ProgressView.
-            ProgressView("正在加载中")
-              .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // First run only: mirror the poster grid while 采集站源 refreshes.
+            // Later runs keep historical posters on screen instead.
+            ScrollView {
+              browseSkeletonGrid
+                .padding(.vertical)
+                .padding(.bottom, 72)
+            }
           } else if !hasActiveWarehouse {
             ScrollView {
               emptyContent
@@ -376,7 +380,7 @@ struct BrowseView: View {
       }
     }
     .padding(.horizontal)
-    .accessibilityLabel("正在加载分类")
+    .accessibilityLabel("正在加载内容")
   }
 
   private func posterButton(_ item: MediaItem) -> some View {

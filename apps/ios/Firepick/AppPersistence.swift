@@ -661,16 +661,19 @@ final class AppPersistence {
     defaults.set(data, forKey: key)
   }
 
-  /// Keep browse lists across launches (maxAge). Includes filter keys + Douban order.
-  func loadBrowseCategoryCache(maxAge: TimeInterval = 6 * 60 * 60) -> BrowseCategoryCacheFile? {
+  /// Keep the last successfully painted browse lists for stale-while-revalidate.
+  /// The cache is historical UI only: entry refreshes sources before replacing it.
+  func loadBrowseCategoryCache(maxAge: TimeInterval? = nil) -> BrowseCategoryCacheFile? {
     guard let data = try? Data(contentsOf: browseCategoryCacheURL),
       let decoded = try? JSONDecoder().decode(BrowseCategoryCacheFile.self, from: data)
     else {
       return nil
     }
-    guard Date().timeIntervalSince(decoded.savedAt) < maxAge else {
-      try? fileManager.removeItem(at: browseCategoryCacheURL)
-      return nil
+    if let maxAge {
+      guard Date().timeIntervalSince(decoded.savedAt) < maxAge else {
+        try? fileManager.removeItem(at: browseCategoryCacheURL)
+        return nil
+      }
     }
     return decoded
   }

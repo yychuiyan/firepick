@@ -351,6 +351,8 @@ final class AppModel {
   var suppressNetworkBanner = false
   var suppressConstrainedBanner = false
   private var homeLoadGeneration = 0
+  /// One browse-entry refresh owns the automatic source probe + follow-up load.
+  private var isPreparingBrowseEntry = false
   /// Category switch / loadMore only — must not cancel `prefetchCategories`.
   private var categoryLoadGeneration = 0
   private var searchLoadGeneration = 0
@@ -3562,6 +3564,7 @@ final class AppModel {
   /// Refresh only the visible category. Menu state, other category caches,
   /// and their scroll anchors stay intact.
   func refreshCurrentCategory() async {
+    await waitForAggregatedSourceRefresh()
     guard let site = selectedSite, let category = selectedCategory else {
       await reloadHome()
       return
@@ -3640,6 +3643,17 @@ final class AppModel {
       } else {
         presentRecoverableError(error.localizedDescription, action: .refreshBrowseCategory)
       }
+    }
+  }
+
+  /// Pull-to-refresh and search must not capture the old source pool while
+  /// 采集站管理 is still running its automatic entry refresh.
+  private func waitForAggregatedSourceRefresh() async {
+    guard configuration.sites.contains(where: { $0.key == "firepick_cms" }) else {
+      return
+    }
+    while (isPreparingBrowseEntry || isCollectionProbeRunning), !Task.isCancelled {
+      try? await Task.sleep(for: .milliseconds(100))
     }
   }
 
@@ -3812,6 +3826,7 @@ final class AppModel {
   func search() async {
     let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !keyword.isEmpty else { return }
+    await waitForAggregatedSourceRefresh()
     searchLoadGeneration += 1
     let generation = searchLoadGeneration
     aiSearchTask?.cancel()
@@ -3836,7 +3851,9 @@ final class AppModel {
     }
     var sites: [SiteConfiguration]
     if multiSourceSearchEnabled {
-      sites = onDeviceSites
+      // Multi-source search includes the aggregated site, so it must use the
+      // providers refreshed by 采集站管理 rather than the raw config template.
+      sites = onDeviceSites.map(siteWithActiveCMSProviders)
     } else if let selected = selectedSite {
       sites = [selected]
     } else {
@@ -5290,16 +5307,28 @@ final class AppModel {
     // deferred so cold start is not blocked on a second config download.
     let needsOfficialPin = officialSourceNeedsUpdate
     if needsOfficialPin {
-      await maybeAutoUpdateOfficialSource()
+      await maybeAutoUpdateOfficialSource(selectInitialSite: false)
     }
 
-    // First paint as soon as disk (or pinned) config is ready.
-    await selectPendingInitialSite()
+    let refreshesBeforeBrowse =
+      currentConnection != nil
+      && !onDeviceSites.isEmpty
+      && configuration.sites.contains(where: { $0.key == "firepick_cms" })
+    if refreshesBeforeBrowse {
+      // Paint disk history (or the first-run placeholder), refresh 采集站管理,
+      // then request the VOD home from that freshly ranked source pool.
+      await restoreAggregatedBrowse()
+    } else {
+      // First paint as soon as disk (or pinned) config is ready.
+      await selectPendingInitialSite()
+    }
     if homeResult?.list.isEmpty == false {
       errorMessage = nil
     }
-    // 首次进入系统：后台自动更新采集站管理「最佳线路」（不挡首屏）.
-    probeCollectionStationsAfterLaunch()
+    if !refreshesBeforeBrowse {
+      // 非聚合线路仍可在首屏后安静更新测速徽标。
+      probeCollectionStationsAfterLaunch()
+    }
 
     if !needsOfficialPin, let connection = currentConnection {
       let connectionURL = connection.url
@@ -5355,12 +5384,42 @@ final class AppModel {
     return false
   }
 
+  /// Official 拾萤聚合 entry: history paints immediately when present, while a
+  /// first run shows the browse skeleton. 采集站管理 refreshes automatically,
+  /// but a non-empty history stays on screen until the user pulls to refresh.
+  private func restoreAggregatedBrowse() async {
+    if let candidate = pendingInitialSiteCandidate() {
+      restoreInitialBrowseCacheIfNeeded(site: candidate)
+    }
+    let hadHistory = homeResult?.list.isEmpty == false
+    isPreparingBrowseEntry = true
+    if !hadHistory {
+      isLoadingHome = true
+    }
+    defer {
+      isPreparingBrowseEntry = false
+      if !hadHistory {
+        isLoadingHome = false
+      }
+    }
+
+    await ensureBestCMSLinesOnEnter(maxAge: 0)
+    guard !Task.isCancelled else { return }
+    if hadHistory {
+      activatePendingInitialSiteWithoutLoading()
+    } else {
+      // First run has no old source data to preserve; after the automatic
+      // source update, load the initial list from the refreshed pool.
+      await selectPendingInitialSite()
+    }
+  }
+
   /// Ensures the VOD home has a selected site and loaded content after a
   /// configuration address is applied — including when the user is still on Settings.
   func ensureHomeContentLoaded() async {
     guard currentConnection != nil else { return }
     // restorePersistentState owns the first home load; racing it shows a second spinner.
-    if isRestoringSession || isLoadingHome { return }
+    if isRestoringSession || isLoadingHome || isPreparingBrowseEntry { return }
     if selectedSite == nil {
       await selectPendingInitialSite()
       return
@@ -5375,6 +5434,52 @@ final class AppModel {
     }
     if homeResult?.list.isEmpty == false {
       prefetchLiveSourcesAfterHomeIfNeeded()
+    }
+  }
+
+  /// Called when the user returns to 点播. Existing posters stay visible while
+  /// 采集站管理 refreshes; the refreshed source API then replaces that history.
+  func prepareBrowseTabOnEntry() async {
+    guard selectedTab == .vod, currentConnection != nil,
+      !isRestoringSession, !isPreparingBrowseEntry, !isLoadingHome
+    else { return }
+    guard configuration.sites.contains(where: { $0.key == "firepick_cms" }) else {
+      await ensureHomeContentLoaded()
+      return
+    }
+
+    let context = "\(currentConnection?.url ?? "")|\(contentMode.rawValue)"
+    let hadHistory = homeResult?.list.isEmpty == false
+    isPreparingBrowseEntry = true
+    if !hadHistory {
+      isLoadingHome = true
+    }
+    defer {
+      isPreparingBrowseEntry = false
+      if !hadHistory {
+        isLoadingHome = false
+      }
+    }
+
+    // 采集站管理 may already be refreshing after its own entry. Reuse that
+    // pass instead of starting a second full candidate probe.
+    if isCollectionProbeRunning {
+      while isCollectionProbeRunning, !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(100))
+      }
+    } else {
+      await ensureBestCMSLinesOnEnter(maxAge: 0)
+    }
+    guard !Task.isCancelled, selectedTab == .vod,
+      context == "\(currentConnection?.url ?? "")|\(contentMode.rawValue)"
+    else { return }
+
+    if hadHistory {
+      // Keep the last source-interface snapshot untouched. The refreshed
+      // selectedSite is already live for search and manual pull-to-refresh.
+      prefetchLiveSourcesAfterHomeIfNeeded()
+    } else {
+      await reloadHome()
     }
   }
 
@@ -5413,7 +5518,7 @@ final class AppModel {
   }
 
   /// Quietly refresh the official warehouse when the saved URL is behind.
-  func maybeAutoUpdateOfficialSource() async {
+  func maybeAutoUpdateOfficialSource(selectInitialSite: Bool = true) async {
     guard officialSourceNeedsUpdate, !didAutoUpdateOfficialSource, !isUpdatingOfficialSource else {
       return
     }
@@ -5424,15 +5529,16 @@ final class AppModel {
       isUpdatingOfficialSource = false
       statusToast = nil
     }
-    if !(await applyOfficialSource()) {
+    if !(await applyOfficialSource(selectInitialSite: selectInitialSite)) {
       didAutoUpdateOfficialSource = false
     }
   }
 
   @discardableResult
-  func applyOfficialSource() async -> Bool {
+  func applyOfficialSource(selectInitialSite: Bool = true) async -> Bool {
     let ok = await applyConfiguration(
       urlString: Self.officialSourceURL,
+      selectInitialSite: selectInitialSite,
       displayURL: Self.officialSourceURL
     )
     // Redirects / CDN responses often drop ?v=; pin the versioned official URL.
@@ -5463,20 +5569,35 @@ final class AppModel {
     }
   }
 
-  private func selectPendingInitialSite() async {
-    guard currentConnection != nil, selectedSite == nil, !onDeviceSites.isEmpty else {
-      return
-    }
+  private func pendingInitialSiteCandidate() -> SiteConfiguration? {
     let persisted = pendingInitialSiteKey.flatMap { key in
       configuration.sites.first(where: { $0.key == key && isOnDeviceCapable($0) })
     }
-    pendingInitialSiteKey = nil
     let httpFirst = onDeviceSites.first(where: { router.route($0).runtime == .http })
     let anyOnDevice = onDeviceSites.first
-    if let site = persisted ?? httpFirst ?? anyOnDevice {
-      restoreInitialBrowseCacheIfNeeded(site: site)
-      await selectSite(site, preserveBrowse: homeResult?.list.isEmpty == false)
-    }
+    return persisted ?? httpFirst ?? anyOnDevice
+  }
+
+  private func selectPendingInitialSite() async {
+    guard currentConnection != nil, selectedSite == nil, !onDeviceSites.isEmpty,
+      let site = pendingInitialSiteCandidate()
+    else { return }
+    pendingInitialSiteKey = nil
+    restoreInitialBrowseCacheIfNeeded(site: site)
+    await selectSite(site, preserveBrowse: homeResult?.list.isEmpty == false)
+  }
+
+  /// Keep the restored history without issuing a network home request. Search,
+  /// detail lookup, and the user's pull-to-refresh all route through this site
+  /// and therefore immediately use the sources refreshed above.
+  private func activatePendingInitialSiteWithoutLoading() {
+    guard currentConnection != nil, selectedSite == nil,
+      let site = pendingInitialSiteCandidate()
+    else { return }
+    pendingInitialSiteKey = nil
+    selectedSite = siteWithActiveCMSProviders(site)
+    persistence?.saveSelectedSiteKey(site.key)
+    prefetchLiveSourcesAfterHomeIfNeeded()
   }
 
   private func autoPlayFirstAvailable() async {

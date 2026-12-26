@@ -25,13 +25,16 @@ struct RootView: View {
         .tag(AppModel.Tab.settings)
     }
     .tint(.orange)
-    .onChange(of: model.selectedTab) { _, _ in
+    .onChange(of: model.selectedTab) { _, tab in
       UIApplication.shared.sendAction(
         #selector(UIResponder.resignFirstResponder),
         to: nil,
         from: nil,
         for: nil
       )
+      if tab == .vod {
+        Task { await model.prepareBrowseTabOnEntry() }
+      }
     }
     .toolbarBackground(.visible, for: .tabBar)
     .safeAreaInset(edge: .top, spacing: 0) {
