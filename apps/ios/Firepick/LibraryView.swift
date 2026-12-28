@@ -79,6 +79,9 @@ struct LibraryView: View {
         }
       }()
       PosterPrefetch.warm(items: items, limit: 24)
+      if mode == .favorites {
+        await model.refreshFavoriteMetadata()
+      }
     }
     .navigationDestination(
       isPresented: Binding(

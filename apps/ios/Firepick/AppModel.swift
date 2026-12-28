@@ -353,6 +353,7 @@ final class AppModel {
   private var homeLoadGeneration = 0
   /// One browse-entry refresh owns the automatic source probe + follow-up load.
   private var isPreparingBrowseEntry = false
+  private var isRefreshingFavoriteMetadata = false
   /// Category switch / loadMore only — must not cancel `prefetchCategories`.
   private var categoryLoadGeneration = 0
   private var searchLoadGeneration = 0
@@ -1513,10 +1514,126 @@ final class AppModel {
   /// Latest watch state for a favourite, matching by programme title so a
   /// provider/VOD-id change does not hide the user's current episode.
   func libraryHistoryEntry(for favorite: FavoriteEntry) -> HistoryEntry? {
-    let target = Self.normalizedTitle(favorite.item.name)
-    return history
-      .filter { Self.normalizedTitle($0.item.name) == target }
-      .max { $0.updatedAt < $1.updatedAt }
+    latestHistoryEntry(for: favorite.item)
+  }
+
+  /// Resume/highlight rules use the programme title as the stable identity.
+  /// The newest row wins even when its provider or VOD id changed.
+  func latestHistoryEntry(for item: MediaItem) -> HistoryEntry? {
+    LibraryHistoryPolicy.latestEntry(
+      in: history,
+      matchingTitle: item.name
+    )
+  }
+
+  /// Refresh stored favourite rows from their current detail endpoint. The
+  /// previous rows stay visible while this runs; successful responses replace
+  /// stale episode counts, artwork and play data without changing identity.
+  func refreshFavoriteMetadata() async {
+    guard let library, !isRefreshingFavoriteMetadata else { return }
+    await waitForAggregatedSourceRefresh()
+    let targets = libraryFavoritePrograms
+    guard !targets.isEmpty else { return }
+
+    isRefreshingFavoriteMetadata = true
+    defer { isRefreshingFavoriteMetadata = false }
+
+    var changed = false
+    for entry in targets {
+      guard let item = await refreshedFavoriteItem(entry) else { continue }
+      guard item != entry.item else { continue }
+      do {
+        try await library.saveFavorite(
+          FavoriteEntry(
+            sourceKey: entry.sourceKey,
+            item: item,
+            createdAt: entry.createdAt
+          )
+        )
+        changed = true
+      } catch {
+        continue
+      }
+    }
+    if changed {
+      try? await refreshLibrary()
+    }
+  }
+
+  private func refreshedFavoriteItem(_ entry: FavoriteEntry) async -> MediaItem? {
+    guard let sourceKey = entry.sourceKey.isEmpty
+      ? entry.item.sourceKey
+      : entry.sourceKey,
+      let site = configuration.sites.first(where: { $0.key == sourceKey })
+    else { return nil }
+    do {
+      let provider = try await provider(for: site)
+      guard let latest = try await provider.detailContent(id: entry.item.vodId).list.first
+      else { return nil }
+      var scoped = latest
+      scoped.vodId = entry.item.vodId
+      scoped.sourceKey = sourceKey
+      return LibraryMetadataPolicy.merge(base: entry.item, latest: scoped)
+    } catch {
+      return nil
+    }
+  }
+
+  /// Opening a detail page already fetches current metadata. Persist it back to
+  /// matching favourite/history snapshots so returning to a library row never
+  /// falls back to the episode count captured when it was first saved.
+  private func persistRefreshedLibraryMetadata(
+    _ latest: MediaItem,
+    sourceKey: String
+  ) async {
+    guard let library else { return }
+    var scoped = latest
+    scoped.sourceKey = sourceKey
+    var changed = false
+
+    for entry in favorites
+    where entry.sourceKey == sourceKey && entry.item.vodId == latest.vodId {
+      let merged = LibraryMetadataPolicy.merge(base: entry.item, latest: scoped)
+      guard merged != entry.item else { continue }
+      do {
+        try await library.saveFavorite(
+          FavoriteEntry(
+            sourceKey: entry.sourceKey,
+            item: merged,
+            createdAt: entry.createdAt
+          )
+        )
+        changed = true
+      } catch {
+        continue
+      }
+    }
+
+    for entry in history
+    where entry.sourceKey == sourceKey && entry.item.vodId == latest.vodId {
+      let merged = LibraryMetadataPolicy.merge(base: entry.item, latest: scoped)
+      guard merged != entry.item else { continue }
+      do {
+        try await library.saveHistory(
+          HistoryEntry(
+            sourceKey: entry.sourceKey,
+            item: merged,
+            episodeId: entry.episodeId,
+            episodeName: entry.episodeName,
+            position: entry.position,
+            duration: entry.duration,
+            updatedAt: entry.updatedAt
+          )
+        )
+        changed = true
+      } catch {
+        continue
+      }
+    }
+
+    if changed {
+      try? await refreshLibrary()
+    }
   }
 
   /// Library cards may still store dead CDN covers — borrow a healthier pic from home/history/search.
@@ -4130,6 +4247,9 @@ final class AppModel {
       }
       attachSourceKey(site.key, to: &result)
       detailResult = result
+      if let latest = result.list.first {
+        await persistRefreshedLibraryMetadata(latest, sourceKey: site.key)
+      }
       return true
     } catch {
       lastRecoverableAction = .loadDetail(item)

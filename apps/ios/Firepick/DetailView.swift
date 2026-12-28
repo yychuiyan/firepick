@@ -144,7 +144,9 @@ struct DetailView: View {
     {
       return match
     }
-    return forVod.first
+    // A favourite may still point at an old line whose last row was episode 42
+    // while the programme's newest watch state moved to episode 51 elsewhere.
+    return forVod.first ?? model.latestHistoryEntry(for: detail)
   }
 
   private var isDetailLoading: Bool {
@@ -1712,7 +1714,7 @@ struct DetailView: View {
 
   /// History for this vodId, or same title under another 来源.
   private var titleHistoryHint: (name: String, position: Double)? {
-    if let history = historyEntry {
+    if let history = resumeHistoryEntry {
       return (history.episodeName, history.position)
     }
     let target = Self.normalizedTitleKey(currentItem.name)
@@ -1723,6 +1725,14 @@ struct DetailView: View {
       })
     else { return nil }
     return (match.episodeName, match.position)
+  }
+
+  /// Initial resume follows the programme's newest watch row across providers,
+  /// matching what 我的收藏 displays. Source-local rows remain available after
+  /// the user deliberately switches episodes.
+  private var resumeHistoryEntry: HistoryEntry? {
+    model.latestHistoryEntry(for: currentItem)
+      ?? model.latestHistoryEntry(for: detail)
   }
 
   private static func normalizedTitleKey(_ title: String) -> String {
@@ -2062,7 +2072,7 @@ struct DetailView: View {
     // Source handoff keeps the live clock. Fresh open applies「已看完 → 0」.
     let resumePosition: Double? = {
       if let handoff { return max(0, handoff.position) }
-      if let entry = historyEntry {
+      if let entry = resumeHistoryEntry {
         return AppModel.resumeStartPosition(
           position: entry.position,
           duration: entry.duration
