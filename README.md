@@ -19,9 +19,9 @@
 当前公开发布版本：
 
 ```text
-Version: 0.1.53
-Build:   202612261142
-SHA-256: 5d1fa077668f5b7be062c57c85a9752da9ea3c6b4cd8d823f4df6aab40646ad9
+Version: 0.1.54
+Build:   202612281112
+SHA-256: 94554ae7f329200b9a26b8640842ff1d8981bce8effb03a001d02a38e0fa4da0
 ```
 
 SideStore 更新源：
@@ -33,7 +33,7 @@ https://firepick-1302621537.cos.ap-shanghai.myqcloud.com/firepick/firepick.json
 当前 IPA 下载地址：
 
 ```text
-https://dl.yychuiyan.com/firepick/Firepick-0.1.53.ipa
+https://dl.yychuiyan.com/firepick/Firepick-0.1.54.ipa
 ```
 
 ## 功能概览
